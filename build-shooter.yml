@@ -1,0 +1,551 @@
+name: Build APK
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.7
+      - name: Create project files
+        run: |
+          mkdir -p "$(dirname "app/build.gradle.kts")"
+          cat > "app/build.gradle.kts" <<'EOF_FILE'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.example.shooter"
+              compileSdk = 34
+
+              defaultConfig {
+                  applicationId = "com.example.shooter"
+                  minSdk = 26
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+
+          dependencies {
+              implementation("androidx.core:core-ktx:1.13.1")
+          }
+          EOF_FILE
+          mkdir -p "$(dirname "app/src/main/AndroidManifest.xml")"
+          cat > "app/src/main/AndroidManifest.xml" <<'EOF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <application
+                  android:allowBackup="true"
+                  android:label="@string/app_name"
+                  android:theme="@android:style/Theme.Material.NoActionBar.Fullscreen">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:screenOrientation="portrait">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF_FILE
+          mkdir -p "$(dirname "app/src/main/java/com/example/shooter/GameView.kt")"
+          cat > "app/src/main/java/com/example/shooter/GameView.kt" <<'EOF_FILE'
+          package com.example.shooter
+
+          import android.content.Context
+          import android.graphics.Canvas
+          import android.graphics.Color
+          import android.graphics.Paint
+          import android.graphics.Path
+          import android.view.MotionEvent
+          import android.view.View
+          import kotlin.math.hypot
+          import kotlin.math.max
+          import kotlin.math.min
+          import kotlin.math.sin
+          import kotlin.random.Random
+
+          class GameView(ctx: Context) : View(ctx) {
+
+              private class Bullet(var x: Float, var y: Float, val vy: Float, val enemy: Boolean)
+
+              private class Enemy(var x: Float, var y: Float, val kind: Int, var hp: Int) {
+                  val baseX = x
+                  var t = 0f
+                  var cd = 1f
+              }
+
+              private class Particle(var x: Float, var y: Float, val vx: Float, val vy: Float, var life: Float, val color: Int)
+              private class Drop(var x: Float, var y: Float)
+              private class Star(val x: Float, var y: Float, val speed: Float, val size: Float)
+
+              private val prefs = ctx.getSharedPreferences("shooter", Context.MODE_PRIVATE)
+              private val rnd = Random(System.nanoTime())
+              private val bullets = ArrayList<Bullet>()
+              private val enemies = ArrayList<Enemy>()
+              private val particles = ArrayList<Particle>()
+              private val drops = ArrayList<Drop>()
+              private val stars = ArrayList<Star>()
+              private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+              private val path = Path()
+
+              private var u = 1f          // единица размера: ширина экрана / 360
+              private var w = 0f
+              private var h = 0f
+              private var px = 0f
+              private var py = 0f
+              private var tx = 0f
+              private var ty = 0f
+              private var lives = 3
+              private var score = 0
+              private var best = prefs.getInt("best", 0)
+              private var elapsed = 0f
+              private var fireTimer = 0f
+              private var spawnTimer = 1f
+              private var power = 0f
+              private var invuln = 0f
+              private var gameOver = false
+              private var overTime = 0f
+              private var last = 0L
+
+              override fun onSizeChanged(nw: Int, nh: Int, ow: Int, oh: Int) {
+                  super.onSizeChanged(nw, nh, ow, oh)
+                  w = nw.toFloat()
+                  h = nh.toFloat()
+                  u = w / 360f
+                  stars.clear()
+                  for (i in 0 until 70) {
+                      stars.add(
+                          Star(
+                              rnd.nextFloat() * w, rnd.nextFloat() * h,
+                              (20f + rnd.nextFloat() * 80f) * u,
+                              (0.6f + rnd.nextFloat() * 1.2f) * u
+                          )
+                      )
+                  }
+                  reset()
+              }
+
+              private fun reset() {
+                  bullets.clear(); enemies.clear(); particles.clear(); drops.clear()
+                  lives = 3; score = 0; elapsed = 0f; power = 0f; invuln = 1f
+                  gameOver = false; overTime = 0f
+                  fireTimer = 0f; spawnTimer = 1f
+                  px = w / 2f; py = h * 0.8f
+                  tx = px; ty = py
+              }
+
+              override fun onTouchEvent(e: MotionEvent): Boolean {
+                  when (e.actionMasked) {
+                      MotionEvent.ACTION_DOWN -> {
+                          if (gameOver && overTime > 0.8f) reset()
+                          tx = e.x; ty = e.y - 80f * u
+                      }
+                      MotionEvent.ACTION_MOVE -> {
+                          tx = e.x; ty = e.y - 80f * u
+                      }
+                  }
+                  return true
+              }
+
+              override fun onDraw(canvas: Canvas) {
+                  val now = System.nanoTime()
+                  var dt = if (last == 0L) 0.016f else (now - last) / 1_000_000_000f
+                  last = now
+                  if (dt > 0.05f) dt = 0.05f
+                  if (w > 0f) {
+                      update(dt)
+                      render(canvas)
+                  }
+                  postInvalidateOnAnimation()
+              }
+
+              // ---------------- логика ----------------
+
+              private fun burst(x: Float, y: Float, color: Int, n: Int) {
+                  for (i in 0 until n) {
+                      val a = rnd.nextFloat() * 6.2832f
+                      val s = (60f + rnd.nextFloat() * 200f) * u
+                      particles.add(
+                          Particle(x, y, kotlin.math.cos(a) * s, sin(a) * s, 0.3f + rnd.nextFloat() * 0.4f, color)
+                      )
+                  }
+              }
+
+              private fun killEnemy(j: Int) {
+                  val e = enemies.removeAt(j)
+                  score += 10 * (e.kind + 1)
+                  val col = when (e.kind) {
+                      0 -> Color.rgb(230, 70, 70)
+                      1 -> Color.rgb(255, 160, 40)
+                      else -> Color.rgb(170, 90, 240)
+                  }
+                  burst(e.x, e.y, col, 14)
+                  if (rnd.nextFloat() < 0.1f) drops.add(Drop(e.x, e.y))
+              }
+
+              private fun hitPlayer() {
+                  lives -= 1
+                  invuln = 1.5f
+                  burst(px, py, Color.CYAN, 20)
+                  if (lives <= 0) {
+                      gameOver = true
+                      overTime = 0f
+                      if (score > best) {
+                          best = score
+                          prefs.edit().putInt("best", best).apply()
+                      }
+                  }
+              }
+
+              private fun update(dt: Float) {
+                  for (s in stars) {
+                      s.y += s.speed * dt
+                      if (s.y > h) s.y = 0f
+                  }
+                  for (i in particles.indices.reversed()) {
+                      val p = particles[i]
+                      p.x += p.vx * dt
+                      p.y += p.vy * dt
+                      p.life -= dt
+                      if (p.life <= 0f) particles.removeAt(i)
+                  }
+                  if (gameOver) {
+                      overTime += dt
+                      return
+                  }
+                  elapsed += dt
+
+                  // корабль плавно едет за пальцем
+                  tx = tx.coerceIn(20f * u, w - 20f * u)
+                  ty = ty.coerceIn(h * 0.25f, h - 40f * u)
+                  val k = min(1f, 14f * dt)
+                  px += (tx - px) * k
+                  py += (ty - py) * k
+                  if (invuln > 0f) invuln -= dt
+                  if (power > 0f) power -= dt
+
+                  // автоогонь
+                  fireTimer -= dt
+                  if (fireTimer <= 0f) {
+                      fireTimer = if (power > 0f) 0.11f else 0.2f
+                      bullets.add(Bullet(px, py - 22f * u, -900f * u, false))
+                      if (power > 0f) {
+                          bullets.add(Bullet(px - 14f * u, py - 12f * u, -900f * u, false))
+                          bullets.add(Bullet(px + 14f * u, py - 12f * u, -900f * u, false))
+                      }
+                  }
+
+                  // появление врагов (со временем чаще и сложнее)
+                  spawnTimer -= dt
+                  if (spawnTimer <= 0f) {
+                      val base = max(0.3f, 1.1f - elapsed * 0.012f)
+                      spawnTimer = base * (0.7f + rnd.nextFloat() * 0.5f)
+                      val roll = rnd.nextFloat()
+                      val kind = when {
+                          elapsed > 25f && roll < 0.2f -> 2
+                          elapsed > 8f && roll < 0.5f -> 1
+                          else -> 0
+                      }
+                      val x = (24f + rnd.nextFloat() * (360f - 48f)) * u
+                      enemies.add(Enemy(x, -30f * u, kind, if (kind == 2) 4 else 1))
+                  }
+
+                  // движение врагов
+                  for (i in enemies.indices.reversed()) {
+                      val e = enemies[i]
+                      e.t += dt
+                      val sp = when (e.kind) {
+                          0 -> 110f
+                          1 -> 140f
+                          else -> 60f
+                      }
+                      val speed = (sp + min(elapsed, 60f) * 1.5f) * u
+                      e.y += speed * dt
+                      if (e.kind == 1) {
+                          e.x = (e.baseX + sin(e.t * 3f) * 50f * u).coerceIn(16f * u, w - 16f * u)
+                      }
+                      if (e.kind == 2) {
+                          e.cd -= dt
+                          if (e.cd <= 0f) {
+                              e.cd = 1.4f
+                              bullets.add(Bullet(e.x, e.y + 20f * u, 380f * u, true))
+                          }
+                      }
+                      if (e.y > h + 40f * u) enemies.removeAt(i)
+                  }
+
+                  // пули и попадания
+                  for (i in bullets.indices.reversed()) {
+                      val b = bullets[i]
+                      b.y += b.vy * dt
+                      if (b.y < -20f * u || b.y > h + 20f * u) {
+                          bullets.removeAt(i)
+                          continue
+                      }
+                      if (b.enemy) {
+                          if (invuln <= 0f && hypot(b.x - px, b.y - py) < 16f * u) {
+                              bullets.removeAt(i)
+                              hitPlayer()
+                          }
+                      } else {
+                          var hit = false
+                          for (j in enemies.indices.reversed()) {
+                              val e = enemies[j]
+                              val r = (if (e.kind == 2) 22f else 16f) * u
+                              if (hypot(b.x - e.x, b.y - e.y) < r + 4f * u) {
+                                  hit = true
+                                  e.hp -= 1
+                                  if (e.hp <= 0) killEnemy(j)
+                                  break
+                              }
+                          }
+                          if (hit) bullets.removeAt(i)
+                      }
+                  }
+
+                  // таран: враг врезался в корабль
+                  for (j in enemies.indices.reversed()) {
+                      if (gameOver) break
+                      val e = enemies[j]
+                      val r = (if (e.kind == 2) 22f else 16f) * u
+                      if (invuln <= 0f && hypot(e.x - px, e.y - py) < r + 10f * u) {
+                          killEnemy(j)
+                          hitPlayer()
+                      }
+                  }
+
+                  // бонусы
+                  for (i in drops.indices.reversed()) {
+                      val d = drops[i]
+                      d.y += 120f * u * dt
+                      if (hypot(d.x - px, d.y - py) < 26f * u) {
+                          power = 8f
+                          burst(d.x, d.y, Color.GREEN, 8)
+                          drops.removeAt(i)
+                      } else if (d.y > h + 20f * u) {
+                          drops.removeAt(i)
+                      }
+                  }
+              }
+
+              // ---------------- отрисовка ----------------
+
+              private fun tri(c: Canvas, x: Float, y: Float, r: Float, down: Boolean) {
+                  path.reset()
+                  if (down) {
+                      path.moveTo(x - r, y - r)
+                      path.lineTo(x + r, y - r)
+                      path.lineTo(x, y + r)
+                  } else {
+                      path.moveTo(x, y - r)
+                      path.lineTo(x - r * 0.8f, y + r)
+                      path.lineTo(x + r * 0.8f, y + r)
+                  }
+                  path.close()
+                  c.drawPath(path, paint)
+              }
+
+              private fun diamond(c: Canvas, x: Float, y: Float, r: Float) {
+                  path.reset()
+                  path.moveTo(x, y - r)
+                  path.lineTo(x + r, y)
+                  path.lineTo(x, y + r)
+                  path.lineTo(x - r, y)
+                  path.close()
+                  c.drawPath(path, paint)
+              }
+
+              private fun render(c: Canvas) {
+                  c.drawColor(Color.rgb(8, 10, 28))
+                  paint.style = Paint.Style.FILL
+                  paint.alpha = 255
+
+                  paint.color = Color.WHITE
+                  for (s in stars) c.drawCircle(s.x, s.y, s.size, paint)
+
+                  for (e in enemies) {
+                      when (e.kind) {
+                          0 -> {
+                              paint.color = Color.rgb(230, 70, 70)
+                              tri(c, e.x, e.y, 16f * u, true)
+                          }
+                          1 -> {
+                              paint.color = Color.rgb(255, 160, 40)
+                              diamond(c, e.x, e.y, 16f * u)
+                          }
+                          else -> {
+                              paint.color = Color.rgb(170, 90, 240)
+                              c.drawCircle(e.x, e.y, 22f * u, paint)
+                              paint.color = Color.WHITE
+                              c.drawCircle(e.x, e.y, (3f + e.hp * 1.5f) * u, paint)
+                          }
+                      }
+                  }
+
+                  for (b in bullets) {
+                      if (b.enemy) {
+                          paint.color = Color.rgb(255, 90, 140)
+                          c.drawCircle(b.x, b.y, 5f * u, paint)
+                      } else {
+                          paint.color = Color.rgb(255, 235, 90)
+                          c.drawRoundRect(b.x - 2f * u, b.y - 8f * u, b.x + 2f * u, b.y + 8f * u, 2f * u, 2f * u, paint)
+                      }
+                  }
+
+                  for (d in drops) {
+                      paint.color = Color.rgb(60, 220, 100)
+                      c.drawCircle(d.x, d.y, 12f * u, paint)
+                      paint.color = Color.BLACK
+                      paint.textAlign = Paint.Align.CENTER
+                      paint.textSize = 14f * u
+                      c.drawText("P", d.x, d.y + 5f * u, paint)
+                  }
+
+                  if (!gameOver && (invuln <= 0f || ((invuln * 12f).toInt() % 2 == 0))) {
+                      paint.color = Color.rgb(255, 150, 40)
+                      path.reset()
+                      path.moveTo(px - 6f * u, py + 20f * u)
+                      path.lineTo(px + 6f * u, py + 20f * u)
+                      path.lineTo(px, py + (30f + rnd.nextFloat() * 10f) * u)
+                      path.close()
+                      c.drawPath(path, paint)
+                      paint.color = Color.rgb(80, 220, 255)
+                      tri(c, px, py, 20f * u, false)
+                  }
+
+                  for (p in particles) {
+                      paint.color = p.color
+                      paint.alpha = (255 * min(1f, p.life * 2f)).toInt().coerceIn(0, 255)
+                      c.drawCircle(p.x, p.y, 2.5f * u, paint)
+                  }
+                  paint.alpha = 255
+
+                  // интерфейс
+                  paint.color = Color.WHITE
+                  paint.textSize = 18f * u
+                  paint.textAlign = Paint.Align.LEFT
+                  c.drawText("Счёт: $score", 16f * u, 56f * u, paint)
+                  paint.textAlign = Paint.Align.RIGHT
+                  c.drawText("Рекорд: $best", w - 16f * u, 56f * u, paint)
+                  for (i in 0 until lives) {
+                      paint.color = Color.rgb(80, 220, 255)
+                      tri(c, 26f * u + i * 26f * u, 84f * u, 9f * u, false)
+                  }
+                  if (power > 0f) {
+                      paint.color = Color.rgb(60, 220, 100)
+                      paint.textAlign = Paint.Align.CENTER
+                      paint.textSize = 14f * u
+                      c.drawText("ТРОЙНОЙ ОГОНЬ", w / 2f, 84f * u, paint)
+                  }
+
+                  if (gameOver) {
+                      paint.color = Color.argb(150, 0, 0, 0)
+                      c.drawRect(0f, 0f, w, h, paint)
+                      paint.color = Color.WHITE
+                      paint.textAlign = Paint.Align.CENTER
+                      paint.isFakeBoldText = true
+                      paint.textSize = 34f * u
+                      c.drawText("ИГРА ОКОНЧЕНА", w / 2f, h / 2f - 20f * u, paint)
+                      paint.isFakeBoldText = false
+                      paint.textSize = 20f * u
+                      c.drawText("Счёт: $score   Рекорд: $best", w / 2f, h / 2f + 20f * u, paint)
+                      if (overTime > 0.8f) {
+                          paint.textSize = 18f * u
+                          c.drawText("Коснись экрана, чтобы начать заново", w / 2f, h / 2f + 70f * u, paint)
+                      }
+                  }
+              }
+          }
+          EOF_FILE
+          mkdir -p "$(dirname "app/src/main/java/com/example/shooter/MainActivity.kt")"
+          cat > "app/src/main/java/com/example/shooter/MainActivity.kt" <<'EOF_FILE'
+          package com.example.shooter
+
+          import android.app.Activity
+          import android.os.Build
+          import android.os.Bundle
+          import android.view.WindowManager
+          import androidx.core.view.WindowCompat
+          import androidx.core.view.WindowInsetsCompat
+          import androidx.core.view.WindowInsetsControllerCompat
+
+          class MainActivity : Activity() {
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  if (Build.VERSION.SDK_INT >= 28) {
+                      window.attributes.layoutInDisplayCutoutMode =
+                          WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                  }
+                  WindowCompat.setDecorFitsSystemWindows(window, false)
+                  window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                  setContentView(GameView(this))
+              }
+
+              override fun onWindowFocusChanged(hasFocus: Boolean) {
+                  super.onWindowFocusChanged(hasFocus)
+                  if (hasFocus) {
+                      val c = WindowInsetsControllerCompat(window, window.decorView)
+                      c.hide(WindowInsetsCompat.Type.systemBars())
+                      c.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                  }
+              }
+          }
+          EOF_FILE
+          mkdir -p "$(dirname "app/src/main/res/values/strings.xml")"
+          cat > "app/src/main/res/values/strings.xml" <<'EOF_FILE'
+          <resources>
+              <string name="app_name">Космо-шутер</string>
+          </resources>
+          EOF_FILE
+          mkdir -p "$(dirname "build.gradle.kts")"
+          cat > "build.gradle.kts" <<'EOF_FILE'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF_FILE
+          mkdir -p "$(dirname "gradle.properties")"
+          cat > "gradle.properties" <<'EOF_FILE'
+          org.gradle.jvmargs=-Xmx2048m
+          android.useAndroidX=true
+          kotlin.code.style=official
+          EOF_FILE
+          mkdir -p "$(dirname "settings.gradle.kts")"
+          cat > "settings.gradle.kts" <<'EOF_FILE'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "Shooter"
+          include(":app")
+          EOF_FILE
+      - name: Build
+        run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: shooter-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
